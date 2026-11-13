@@ -31,6 +31,14 @@ from openpyxl.utils import get_column_letter
 SKIP_SCHEMES = ("mailto:", "tel:", "javascript:", "data:", "sms:", "callto:", "#")
 # Statuses that usually mean "the site refused a bot", not "the link is dead".
 BLOCKED_STATUSES = {401, 403, 429, 999}
+# Errors that mean "the server was too slow or busy", not "the link is dead".
+SLOW_ERRORS = {"Read timed out", "Connection timed out"}
+# Retry these after a pause (seconds), since busy sites throttle bursts of requests.
+RETRY_STATUSES = {429, 502, 503, 504}
+RETRY_WAITS = (2, 5)
+# After the crawl, timed-out links are re-checked one by one with these settings.
+RECHECK_PAUSE = 1
+RECHECK_TIMEOUT = 30
 # Present as a regular desktop Chrome browser; many sites block obvious bot user agents.
 USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
@@ -65,7 +73,7 @@ class Result:
     @property
     def verdict(self) -> str:
         if self.status is None:
-            return "Broken"
+            return "Blocked (check manually)" if self.error in SLOW_ERRORS else "Broken"
         if self.status in BLOCKED_STATUSES:
             return "Blocked (check manually)"
         if self.status >= 400:
@@ -130,13 +138,7 @@ class Crawler:
             time.sleep(self.delay)
         start = time.monotonic()
         try:
-            if want_body:
-                r = self.session.get(url, timeout=self.timeout, allow_redirects=True, stream=True)
-            else:
-                r = self.session.head(url, timeout=self.timeout, allow_redirects=True)
-                if r.status_code >= 400 or r.status_code == 204:
-                    r.close()
-                    r = self.session.get(url, timeout=self.timeout, allow_redirects=True, stream=True)
+            r = self._request_with_retries(url, want_body)
             res.status = r.status_code
             res.final_url = clean(r.url)
             res.content_type = r.headers.get("Content-Type", "").split(";")[0].strip()
@@ -161,6 +163,30 @@ class Crawler:
             res.error = type(e).__name__
         res.elapsed_ms = int((time.monotonic() - start) * 1000)
         return res
+
+    def _request(self, url: str, want_body: bool) -> requests.Response:
+        if want_body:
+            return self.session.get(url, timeout=self.timeout, allow_redirects=True, stream=True)
+        r = self.session.head(url, timeout=self.timeout, allow_redirects=True)
+        if r.status_code >= 400 or r.status_code == 204:
+            r.close()
+            r = self.session.get(url, timeout=self.timeout, allow_redirects=True, stream=True)
+        return r
+
+    def _request_with_retries(self, url: str, want_body: bool) -> requests.Response:
+        """Busy sites often stall or throttle a burst of requests, so a
+        timeout or 429/5xx gets retried after a pause before we give up."""
+        for wait in (*RETRY_WAITS, None):
+            try:
+                r = self._request(url, want_body)
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                if wait is None or self.stop_requested or isinstance(e, requests.exceptions.SSLError):
+                    raise
+            else:
+                if r.status_code not in RETRY_STATUSES or wait is None or self.stop_requested:
+                    return r
+                r.close()
+            time.sleep(wait)
 
     # ---- HTML -----------------------------------------------------------
     def extract_links(self, page_url: str, html: str) -> list[LinkRef]:
@@ -231,6 +257,43 @@ class Crawler:
                     continue
                 self.results[res.url] = res
                 self._progress(res)
+
+        self._recheck_slow(queued)
+
+    def _recheck_slow(self, queued: set[str]) -> None:
+        """Busy sites stall when hit with many parallel requests, so links
+        that timed out get one more try, one at a time, gently paced."""
+        slow = [u for u, r in self.results.items()
+                if r.error in SLOW_ERRORS or r.status in RETRY_STATUSES]
+        if not slow or self.stop_requested:
+            return
+        crawled = set(self.pages_crawled)
+        normal_timeout = self.timeout
+        self.timeout = max(normal_timeout, RECHECK_TIMEOUT)
+        print(f"\nRe-checking {len(slow)} slow links one at a time...", file=sys.stderr)
+        try:
+            while slow and not self.stop_requested:
+                url = slow.pop(0)
+                self.phase = f"Re-checking slow links ({len(slow)} left)"
+                time.sleep(RECHECK_PAUSE)
+                res = self.fetch(url, want_body=url in crawled)
+                if res is None:
+                    break
+                self.results[url] = res
+                self._progress(res)
+                if res.html is None:
+                    continue
+                # A page that failed during the crawl had its links skipped;
+                # record them now and check any we have not seen yet.
+                for link in self.extract_links(res.final_url or url, res.html):
+                    link.source = url
+                    self.links.append(link)
+                    if link.target not in self.results and link.target not in queued:
+                        queued.add(link.target)
+                        slow.append(link.target)
+                res.html = None
+        finally:
+            self.timeout = normal_timeout
 
     def _progress(self, res: Result) -> None:
         mark = res.status if res.status is not None else res.error

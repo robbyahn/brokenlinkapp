@@ -309,7 +309,7 @@ async function poll() {
 
   const notes = [];
   if (s.hit_page_limit) notes.push('Stopped crawling at the ' + s.max_pages + '-page limit. Raise "Max pages" for full coverage.');
-  if (s.blocked) notes.push('"Blocked" links returned 401/403/429, which usually means the site refused an automated check. Open them by hand.');
+  if (s.blocked) notes.push('"Blocked" links returned 401/403/429 or kept timing out after retries, which usually means the site refused or throttled an automated check. Open them by hand.');
   if (s.state === 'error') notes.push(s.error);
   if (s.state === 'stopped') notes.push('The report covers only what was checked before stopping.');
   $('note').hidden = !notes.length; $('note').textContent = notes.join(' ');
